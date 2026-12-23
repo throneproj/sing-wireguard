@@ -120,12 +120,16 @@ func (t *Transport) Bind(ctx context.Context, port uint16) (uint16, error) {
 	}
 	listener := t.options.UDPListener
 	sockets, errs := listenPair(ctx, listener, port, t.readOptions, t.options.OnSelectionChange)
-	for _, err := range errs {
-		if err != nil && !E.IsMulti(err, errFamilyUnsupported) {
-			cancel()
-			closePair(sockets)
-			return 0, err
+	for index, err := range errs {
+		if err == nil || E.IsMulti(err, errFamilyUnsupported) {
+			continue
 		}
+		if index == 1 && sockets[0] != nil && !E.IsMulti(err, errPortInUse) {
+			continue
+		}
+		cancel()
+		closePair(sockets)
+		return 0, err
 	}
 	sockets, err := acceptPair(ctx, listener, t.options.Logger, sockets, errs, t.readOptions)
 	if err != nil {
@@ -224,7 +228,7 @@ func (b *binding) send(batch *packetBatch, packets []*buf.Buffer, destination M.
 		socket = b.sockets[index]
 		if socket == nil {
 			buf.ReleaseMulti(packets)
-			return E.New("no UDP socket for ", destination)
+			return E.Cause(errFamilyUnsupported, "no UDP socket for ", destination)
 		}
 	} else {
 		var err error
