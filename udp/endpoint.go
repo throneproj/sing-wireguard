@@ -108,7 +108,9 @@ func (e *endpoint) send(packets []*buf.Buffer, initiation bool) error {
 	if !destination.IsValid() {
 		destination = e.address
 	}
-	if destination.IsDomain() && (initiation || e.lookup == nil) {
+	// Behind a detour, the domain of a single peer is up to the detour.
+	resolve := destination.IsDomain() && !b.remote.IsDomain()
+	if resolve && (initiation || e.lookup == nil) {
 		ctx := b.ctx
 		e.lookup = sync.OnceValues(func() ([]netip.Addr, error) {
 			return e.transport.options.Lookup(ctx, destination.Fqdn)
@@ -125,7 +127,7 @@ func (e *endpoint) send(packets []*buf.Buffer, initiation bool) error {
 			copy(packet.Bytes()[1:4], e.reserved[:])
 		}
 	}
-	if !destination.IsDomain() {
+	if !resolve {
 		if initiation {
 			packets = e.transport.withPrelude(packets)
 		}
