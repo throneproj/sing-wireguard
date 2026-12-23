@@ -87,6 +87,12 @@ func (e *endpoint) send(packets []*buf.Buffer, initiation bool) error {
 		buf.ReleaseMulti(packets)
 		return net.ErrClosed
 	}
+	if e.generation != b.generation && !initiation && e.transport.options.Prelude != nil {
+		// Only a handshake may open the flow.
+		e.access.Unlock()
+		buf.ReleaseMulti(packets)
+		return nil
+	}
 	if e.generation != b.generation || initiation && e.initiated {
 		if e.address.IsValid() {
 			e.roaming = M.Socksaddr{}
@@ -120,6 +126,9 @@ func (e *endpoint) send(packets []*buf.Buffer, initiation bool) error {
 		}
 	}
 	if !destination.IsDomain() {
+		if initiation {
+			packets = e.transport.withPrelude(packets)
+		}
 		return b.send(&e.batch, packets, destination, local)
 	}
 	addresses, err := lookup()
@@ -136,12 +145,23 @@ func (e *endpoint) send(packets []*buf.Buffer, initiation bool) error {
 	}
 	var sent bool
 	for _, address := range addresses[:len(addresses)-1] {
-		err = b.send(&e.batch, []*buf.Buffer{packets[0].ToOwned()}, M.SocksaddrFrom(address.Unmap(), destination.Port), packetInfo{})
+		err = b.send(&e.batch, e.transport.withPrelude([]*buf.Buffer{packets[0].ToOwned()}), M.SocksaddrFrom(address.Unmap(), destination.Port), packetInfo{})
 		sent = sent || err == nil
 	}
-	err = b.send(&e.batch, packets, M.SocksaddrFrom(addresses[len(addresses)-1].Unmap(), destination.Port), packetInfo{})
+	err = b.send(&e.batch, e.transport.withPrelude(packets), M.SocksaddrFrom(addresses[len(addresses)-1].Unmap(), destination.Port), packetInfo{})
 	if sent {
 		return nil
 	}
 	return err
+}
+
+func (t *Transport) withPrelude(initiation []*buf.Buffer) []*buf.Buffer {
+	if t.options.Prelude == nil {
+		return initiation
+	}
+	var packets []*buf.Buffer
+	for _, packet := range t.options.Prelude() {
+		packets = append(packets, buf.As(packet))
+	}
+	return append(packets, initiation...)
 }
