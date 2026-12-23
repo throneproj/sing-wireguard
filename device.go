@@ -262,6 +262,19 @@ func (d *Device[T]) Restart() {
 	}
 }
 
+// RetryHandshakes sends every unanswered initiation again, at most once a second.
+func (d *Device[T]) RetryHandshakes() {
+	for _, peer := range d.network.Load().order {
+		peer.access.Lock()
+		retry := peer.lastInitiated.Add(time.Second)
+		if peer.initiation != nil && retry.Before(peer.timers.retry) {
+			peer.timers.retry = retry
+			peer.schedule()
+		}
+		peer.access.Unlock()
+	}
+}
+
 func (d *Device[T]) Close() error {
 	d.access.Lock()
 	previous := d.network.Swap(&network[T]{routes: new(bart.Table[*Peer[T]])})
