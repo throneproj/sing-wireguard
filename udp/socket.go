@@ -61,9 +61,13 @@ func newConnectedSocket(conn net.Conn, destination M.Socksaddr, options N.ReadWa
 func newDetourSocket(conn net.PacketConn, options N.ReadWaitOptions) *Socket {
 	socket := newSocket(conn, options)
 	socket.local = netip.AddrPort{}
-	socket.frontHeadroom = N.CalculateFrontHeadroom(socket.conn)
-	socket.rearHeadroom = N.CalculateRearHeadroom(socket.conn)
+	socket.reserveHeadroom()
 	return socket
+}
+
+func (s *Socket) reserveHeadroom() {
+	s.frontHeadroom = N.CalculateFrontHeadroom(s.conn)
+	s.rearHeadroom = N.CalculateRearHeadroom(s.conn)
 }
 
 func newSocket(conn net.PacketConn, options N.ReadWaitOptions) *Socket {
@@ -255,9 +259,6 @@ func (b *packetBatch) writeTo(s *Socket, packets []*buf.Buffer, destination M.So
 	if s.native != nil {
 		return s.native.writePackets(packets, destination, local)
 	}
-	if s.connectedWriter != nil {
-		return s.connectedWriter.WriteConnectedPacketBatch(packets)
-	}
 	if s.frontHeadroom != 0 || s.rearHeadroom != 0 {
 		for i, packet := range packets {
 			buffer := buf.NewSize(s.frontHeadroom + packet.Len() + s.rearHeadroom)
@@ -266,6 +267,9 @@ func (b *packetBatch) writeTo(s *Socket, packets []*buf.Buffer, destination M.So
 			packet.Release()
 			packets[i] = buffer
 		}
+	}
+	if s.connectedWriter != nil {
+		return s.connectedWriter.WriteConnectedPacketBatch(packets)
 	}
 	b.access.Lock()
 	defer b.access.Unlock()
