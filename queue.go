@@ -52,6 +52,7 @@ type outboundBatch struct {
 	generation uint64
 	counter    uint64
 	packets    []*buf.Buffer
+	window     *window
 }
 
 type inboundBatch struct {
@@ -62,7 +63,7 @@ type inboundBatch struct {
 
 func (d *Device[T]) encrypt() {
 	for batch := range d.encryption {
-		batch.session.seal(batch.packets, batch.counter, d.options.MTU)
+		d.seal(batch)
 		batch.ready.Done()
 	}
 }
