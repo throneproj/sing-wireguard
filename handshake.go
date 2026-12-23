@@ -15,16 +15,19 @@ func (d *Device[T]) runHandshakes() {
 	var busyUntil time.Time
 	for packet := range d.handshakes {
 		now := time.Now()
-		if len(d.handshakes) >= cap(d.handshakes)/8 {
+		if !d.options.DisableCookies && len(d.handshakes) >= cap(d.handshakes)/8 {
 			busyUntil = now.Add(time.Second)
 		}
-		d.handshake(packet.Source, packet.Buffer.Bytes(), now.Before(busyUntil))
+		d.handshake(packet.Source, packet.Buffer.Bytes(), packet.message, now.Before(busyUntil))
 		packet.Buffer.Release()
 	}
 }
 
-func (d *Device[T]) handshake(source Source, packet []byte, underLoad bool) {
+func (d *Device[T]) handshake(source Source, packet []byte, message MessageType, underLoad bool) {
 	kind := binary.LittleEndian.Uint32(packet)
+	if message != 0 {
+		kind = uint32(message)
+	}
 	if kind == cookie.TypeReply {
 		index := binary.LittleEndian.Uint32(packet[4:])
 		if peer := d.receiver(index); peer != nil {
@@ -41,12 +44,15 @@ func (d *Device[T]) handshake(source Source, packet []byte, underLoad bool) {
 	accepted, reply := d.cookies.Check(packet, sender, underLoad)
 	if !accepted {
 		if reply != nil {
-			if err := source.Reply(d.handshakeBuffer(reply)); err != nil {
+			d.setType(MessageCookieReply, reply)
+			if err := source.Reply(d.handshakeBuffer(MessageCookieReply, reply, nil)); err != nil {
 				d.options.Logger.Debug(E.Cause(err, "send WireGuard cookie reply"))
 			}
 		}
 		return
 	}
+	// The MACs cover the type a framing chose.
+	binary.LittleEndian.PutUint32(packet, kind)
 	switch kind &^ noise.RetryMask {
 	case noise.TypeInitiation:
 		var peer *Peer[T]
@@ -71,7 +77,10 @@ func (d *Device[T]) handshake(source Source, packet []byte, underLoad bool) {
 	}
 }
 
-func (d *Device[T]) handshakeBuffer(packet []byte) *buf.Buffer {
+func (d *Device[T]) handshakeBuffer(message MessageType, packet []byte, window *window) *buf.Buffer {
+	if d.options.Framing != nil {
+		return d.frameHandshake(message, packet, window.load())
+	}
 	if d.options.FrontHeadroom == 0 && d.options.RearHeadroom == 0 {
 		return buf.As(packet)
 	}
@@ -102,6 +111,7 @@ func (p *Peer[T]) initiate(now time.Time) []byte {
 	}
 	p.initiation = &initiation{index: index, state: state}
 	p.lastInitiated = now
+	p.device.setType(MessageInitiation, packet)
 	p.cookies.AddMACs(packet)
 	p.timers.keepalive = time.Time{}
 	p.authenticated(now)
@@ -132,22 +142,23 @@ func (p *Peer[T]) respond(source Source, request *noise.Request, retry bool) {
 	p.lastTimestamp = request.Timestamp
 	p.lastAccepted = now
 	endpoint := p.options.Endpoint
-	endpoint.Authenticated(source)
+	p.learn(source)
 	p.discard(p.next)
-	p.next = &keypair{Keys: keys, index: index, created: now.Round(0)}
-	p.timers.erase = now.Add(3 * rejectAfterTime)
+	p.next = p.device.newKeypair(keys, index, now, false)
+	p.timers.erase = now.Add(3 * p.device.timing.rejectAfter.max)
 	p.timers.keepalive = time.Time{}
 	p.timers.unanswered = time.Time{}
 	if request.Hybrid && retry {
 		binary.LittleEndian.PutUint32(packet, noise.TypeResponse|noise.RetryMask)
 	}
+	p.device.setType(MessageResponse, packet)
 	p.cookies.AddMACs(packet)
 	p.authenticated(now)
 	p.schedule()
 	p.writers.Add(1)
 	p.access.Unlock()
 	defer p.writers.Done()
-	if err := endpoint.Send([]*buf.Buffer{p.device.handshakeBuffer(packet)}); err != nil && !E.IsClosedOrCanceled(err) {
+	if err := endpoint.Send([]*buf.Buffer{p.device.handshakeBuffer(MessageResponse, packet, p.window)}); err != nil && !E.IsClosedOrCanceled(err) {
 		p.device.options.Logger.Warn(E.Cause(err, p, ": send handshake response"))
 	}
 }
@@ -165,9 +176,9 @@ func (p *Peer[T]) finish(source Source, index uint32, packet []byte) {
 	}
 	now := time.Now()
 	p.initiation = nil
-	p.options.Endpoint.Authenticated(source)
-	p.promote(&keypair{Keys: keys, index: index, created: now.Round(0), initiator: true})
-	p.timers.erase = now.Add(3 * rejectAfterTime)
+	p.learn(source)
+	p.promote(p.device.newKeypair(keys, index, now, true))
+	p.timers.erase = now.Add(3 * p.device.timing.rejectAfter.max)
 	p.authenticated(now)
 	p.transmit(nil, true)
 	p.access.Unlock()

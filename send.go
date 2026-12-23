@@ -19,7 +19,7 @@ const (
 )
 
 func (d *Device[T]) FrontHeadroom() int {
-	return d.options.FrontHeadroom + HeaderSize
+	return d.options.FrontHeadroom + d.framingHeadroom + HeaderSize
 }
 
 func (d *Device[T]) RearHeadroom() int {
@@ -152,7 +152,7 @@ func (p *Peer[T]) transmit(packets []*buf.Buffer, keepalive bool) {
 	}
 	now := time.Now()
 	session := p.current
-	if session == nil || now.Sub(session.created) >= rejectAfterTime ||
+	if session == nil || now.Sub(session.created) >= p.device.timing.rejectAfter.max ||
 		session.counter+uint64(len(p.staged)+len(packets)) >= rejectAfterMessages {
 		p.stage(packets)
 		p.requestHandshake(now)
@@ -169,11 +169,11 @@ func (p *Peer[T]) transmit(packets []*buf.Buffer, keepalive bool) {
 		}
 		packets = []*buf.Buffer{p.device.NewPacket(0)}
 	} else if p.timers.unanswered.IsZero() {
-		p.timers.unanswered = now.Add(keepaliveTimeout + rekeyTimeout)
+		p.timers.unanswered = now.Add(p.device.timing.keepalive.max + p.device.timing.rekeyTimeout.pick())
 	}
-	batch := &outboundBatch{session: session, generation: p.generation, counter: session.counter, packets: packets}
+	batch := &outboundBatch{session: session, generation: p.generation, counter: session.counter, packets: packets, window: p.window}
 	session.counter += uint64(len(packets))
-	if session.counter >= rekeyAfterMessages || session.initiator && now.Sub(session.created) >= rekeyAfterTime {
+	if session.counter >= rekeyAfterMessages || session.initiator && now.Sub(session.created) >= session.rekeyAfter {
 		p.requestHandshake(now)
 	}
 	p.timers.keepalive = time.Time{}
@@ -221,20 +221,45 @@ func (p *Peer[T]) send(queue <-chan *outboundBatch) {
 	}
 }
 
-func (k *keypair) seal(packets []*buf.Buffer, counter uint64, mtu int) {
+func (d *Device[T]) seal(batch *outboundBatch) {
 	var nonce [chacha20poly1305.NonceSize]byte
-	for _, packet := range packets {
+	counter := batch.counter
+	for i, packet := range batch.packets {
 		size := packet.Len()
-		padding := min((-size)&15, max(0, mtu-size))
+		padding := min((-size)&15, max(0, d.options.MTU-size))
+		if batch.window != nil {
+			size += d.framingHeadroom + HeaderSize + chacha20poly1305.Overhead
+			batch.window.observe(size)
+			if d.options.Padding != nil {
+				padding = d.options.Padding(size, batch.window.load())
+				packet = d.reserve(packet, padding+chacha20poly1305.Overhead)
+				batch.packets[i] = packet
+			}
+		}
 		header := packet.ExtendHeader(HeaderSize)
 		binary.LittleEndian.PutUint32(header, typeTransport)
-		binary.LittleEndian.PutUint32(header[4:], k.RemoteIndex)
+		binary.LittleEndian.PutUint32(header[4:], batch.session.RemoteIndex)
 		binary.LittleEndian.PutUint64(header[8:], counter)
 		clear(packet.Extend(padding))
 		plaintext := packet.From(HeaderSize)
 		packet.Extend(chacha20poly1305.Overhead)
 		binary.LittleEndian.PutUint64(nonce[4:], counter)
-		k.Send.Seal(plaintext[:0], nonce[:], plaintext, nil)
+		batch.session.Send.Seal(plaintext[:0], nonce[:], plaintext, nil)
+		if d.options.Framing != nil {
+			d.setType(MessageTransport, header)
+			d.options.Framing.Encode(MessageTransport, packet)
+		}
 		counter++
 	}
+}
+
+func (d *Device[T]) reserve(packet *buf.Buffer, size int) *buf.Buffer {
+	if packet.FreeLen() >= size+d.options.RearHeadroom {
+		return packet
+	}
+	buffer := buf.NewSize(d.FrontHeadroom() + packet.Len() + size + d.options.RearHeadroom)
+	buffer.Resize(d.FrontHeadroom(), 0)
+	buffer.Write(packet.Bytes())
+	packet.Release()
+	return buffer
 }

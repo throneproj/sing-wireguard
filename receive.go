@@ -14,6 +14,9 @@ import (
 )
 
 func (d *Device[T]) Receive(packets []Datagram) {
+	if d.options.Framing != nil {
+		packets = d.unframe(packets)
+	}
 	for len(packets) > 0 {
 		packet := packets[0]
 		data := packet.Buffer.Bytes()
@@ -38,12 +41,17 @@ func (d *Device[T]) Receive(packets []Datagram) {
 		}
 		packets = packets[1:]
 		if isHandshake(data) {
-			select {
-			case d.handshakes <- packet:
-				continue
-			default:
-			}
+			d.queueHandshake(packet)
+		} else {
+			packet.Buffer.Release()
 		}
+	}
+}
+
+func (d *Device[T]) queueHandshake(packet Datagram) {
+	select {
+	case d.handshakes <- packet:
+	default:
 		packet.Buffer.Release()
 	}
 }
@@ -91,7 +99,7 @@ func (p *Peer[T]) receive(index uint32, packets []Datagram) {
 	session := p.session(index)
 	enabled := p.enabled
 	p.access.Unlock()
-	if !enabled || session == nil || time.Since(session.created) >= rejectAfterTime {
+	if !enabled || session == nil || time.Since(session.created) >= p.device.timing.rejectAfter.max {
 		releaseDatagrams(packets)
 		return
 	}
@@ -143,6 +151,7 @@ func (p *Peer[T]) accept(batch *inboundBatch, inbound *inboundPackets) func([]*b
 		return p.writeUnmatched
 	}
 	var source Source
+	var largest int
 	view := p.device.network.Load()
 	inbound.matched = slices.Grow(inbound.matched, len(batch.packets))
 	for _, datagram := range batch.packets {
@@ -152,6 +161,7 @@ func (p *Peer[T]) accept(batch *inboundBatch, inbound *inboundPackets) func([]*b
 			continue
 		}
 		source = datagram.Source
+		largest = max(largest, packet.Len())
 		packet.Advance(HeaderSize)
 		address, size := sourceIP(packet.Bytes())
 		if size == 0 {
@@ -172,7 +182,10 @@ func (p *Peer[T]) accept(batch *inboundBatch, inbound *inboundPackets) func([]*b
 	}
 
 	now := time.Now()
-	p.options.Endpoint.Authenticated(source)
+	p.learn(source)
+	if p.window != nil {
+		p.window.observe(p.device.framingHeadroom + largest + chacha20poly1305.Overhead)
+	}
 	established := session == p.next
 	if established {
 		p.forgetInitiation()
@@ -180,9 +193,9 @@ func (p *Peer[T]) accept(batch *inboundBatch, inbound *inboundPackets) func([]*b
 	}
 	p.timers.unanswered = time.Time{}
 	if (len(inbound.matched) > 0 || len(inbound.unmatched) > 0) && p.timers.keepalive.IsZero() {
-		p.timers.keepalive = now.Add(keepaliveTimeout)
+		p.timers.keepalive = now.Add(p.device.timing.keepalive.pick())
 	}
-	if session == p.current && session.initiator && now.Sub(session.created) > rejectAfterTime-keepaliveTimeout-rekeyTimeout {
+	if session == p.current && session.initiator && now.Sub(session.created) > session.refreshAfter {
 		p.requestHandshake(now)
 	}
 	p.authenticated(now)

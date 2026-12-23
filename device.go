@@ -27,6 +27,9 @@ type Device[T any] struct {
 	workers    sync.WaitGroup
 	done       chan struct{}
 
+	timing          timing
+	framingHeadroom int
+
 	access      sync.Mutex
 	running     bool
 	network     atomic.Pointer[network[T]]
@@ -49,10 +52,15 @@ func NewDevice[T any](options Options[T]) (*Device[T], error) {
 	if options.Workers < 0 {
 		return nil, E.New("invalid WireGuard worker count: ", options.Workers)
 	}
+	timing, err := newTiming(options.Timing)
+	if err != nil {
+		return nil, err
+	}
 	identity := noise.NewIdentity(options.PrivateKey)
 	clear(options.PrivateKey[:])
 	d := &Device[T]{
 		options:    options,
+		timing:     timing,
 		identity:   identity,
 		cookies:    cookie.NewChecker(identity.Public),
 		handshakes: make(chan Datagram, 128),
@@ -62,6 +70,9 @@ func NewDevice[T any](options Options[T]) (*Device[T], error) {
 		indices:    make(map[uint32]*Peer[T]),
 	}
 	d.network.Store(&network[T]{routes: new(bart.Table[*Peer[T]])})
+	if options.Framing != nil {
+		d.framingHeadroom = options.Framing.Headroom(MessageTransport)
+	}
 	workers := options.Workers
 	if workers == 0 {
 		workers = runtime.GOMAXPROCS(0)
@@ -92,6 +103,7 @@ func (d *Device[T]) SetPeers(options []PeerOptions, configure func(index int, pe
 				entry.state = d.options.NewPeer(entry)
 			}
 		}
+		option.Hybrid = option.Hybrid && d.options.Framing == nil
 		if configure != nil {
 			configure(i, entry)
 		}
@@ -164,6 +176,9 @@ func (d *Device[T]) prepareNetwork(previous *network[T], options []PeerOptions) 
 			}
 			entry = &Peer[T]{device: d, publicKey: key, shared: shared, cookies: cookie.NewGenerator(key)}
 			entry.space = sync.NewCond(&entry.access)
+			if d.options.Framing != nil || d.options.Padding != nil {
+				entry.window = newWindow()
+			}
 		}
 		next.peers[key] = entry
 		next.order[i] = entry
@@ -187,6 +202,10 @@ func (d *Device[T]) Peer(publicKey [32]byte) *Peer[T] {
 
 func (d *Device[T]) MTU() int {
 	return d.options.MTU
+}
+
+func (d *Device[T]) Framing() Framing {
+	return d.options.Framing
 }
 
 func (d *Device[T]) Lookup(address netip.Addr) *Peer[T] {

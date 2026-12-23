@@ -18,6 +18,8 @@ const (
 	keepaliveTimeout    = 10 * time.Second
 	rekeyAfterMessages  = 1 << 60
 	rejectAfterMessages = 1<<64 - 1<<13 - 1
+
+	maxHandshakeAttempts = uint32(handshakeTimeout / rekeyTimeout)
 )
 
 type timers struct {
@@ -26,6 +28,9 @@ type timers struct {
 	retry, giveUp                     time.Time
 	unanswered, keepalive, persistent time.Time
 	erase                             time.Time
+
+	requested time.Time
+	attempts  uint64
 }
 
 func (p *Peer[T]) schedule() {
@@ -53,17 +58,27 @@ func (p *Peer[T]) requestHandshake(now time.Time) {
 		return
 	}
 	t.retry = now
-	if earliest := p.lastInitiated.Add(rekeyTimeout); earliest.After(now) {
+	if earliest := p.lastInitiated.Add(p.device.timing.rekeyTimeout.min); earliest.After(now) {
 		t.retry = earliest
 	}
+	t.requested = now
 	t.giveUp = now.Add(handshakeTimeout)
+	if attempts := p.device.timing.attempts; !attempts.IsZero() {
+		// As in wireguard-go, neither the first initiation nor the last one counts.
+		t.attempts = uint64(attempts.Pick()) + 2
+		t.giveUp = time.Time{}
+	}
 	p.schedule()
 }
 
 func (p *Peer[T]) authenticated(now time.Time) {
-	if interval := p.options.PersistentKeepalive; interval != 0 {
-		p.timers.persistent = now.Add(interval)
+	interval := p.options.PersistentKeepalive
+	if jitter := p.options.PersistentKeepaliveJitter; jitter != 0 {
+		interval += rand.N(jitter + 1)
+	} else if interval == 0 {
+		return
 	}
+	p.timers.persistent = now.Add(interval)
 }
 
 func due(deadline, now time.Time) bool {
@@ -85,7 +100,7 @@ func (p *Peer[T]) tick() {
 	}
 	if due(t.unanswered, now) {
 		t.unanswered = time.Time{}
-		p.device.options.Logger.Debug(p, ": no response for ", keepaliveTimeout+rekeyTimeout)
+		p.device.options.Logger.Debug(p, ": no response for ", p.device.timing.keepalive.max+p.device.timing.rekeyTimeout.min)
 		p.requestHandshake(now)
 	}
 	keepalive := due(t.keepalive, now) || due(t.persistent, now)
@@ -97,10 +112,11 @@ func (p *Peer[T]) tick() {
 	var retry bool
 	if due(t.retry, now) {
 		if due(t.giveUp, now) {
+			elapsed := now.Sub(t.requested).Round(time.Second)
 			if len(p.staged) != 0 {
-				p.device.options.Logger.Warn(p, ": handshake timed out after ", handshakeTimeout, ", queued packets dropped: ", len(p.staged))
+				p.device.options.Logger.Warn(p, ": handshake timed out after ", elapsed, ", queued packets dropped: ", len(p.staged))
 			} else {
-				p.device.options.Logger.Debug(p, ": handshake timed out after ", handshakeTimeout)
+				p.device.options.Logger.Debug(p, ": handshake timed out after ", elapsed)
 			}
 			p.forgetInitiation()
 			buf.ReleaseMulti(p.takeStaged())
@@ -110,7 +126,13 @@ func (p *Peer[T]) tick() {
 		} else {
 			retry = p.initiation != nil
 			packet = p.initiate(now)
-			t.retry = now.Add(rekeyTimeout + rand.N(334*time.Millisecond))
+			t.retry = now.Add(p.device.timing.rekeyTimeout.pick() + rand.N(334*time.Millisecond))
+			if t.attempts > 0 {
+				t.attempts--
+				if t.attempts == 0 {
+					t.giveUp = t.retry
+				}
+			}
 		}
 	}
 	p.schedule()
@@ -119,7 +141,7 @@ func (p *Peer[T]) tick() {
 		p.writers.Add(1)
 		p.access.Unlock()
 		defer p.writers.Done()
-		if err := destination.SendInitiation(p.device.handshakeBuffer(packet)); err != nil && !E.IsMulti(err, net.ErrClosed, context.Canceled) {
+		if err := destination.SendInitiation(p.device.handshakeBuffer(MessageInitiation, packet, p.window)); err != nil && !E.IsMulti(err, net.ErrClosed, context.Canceled) {
 			if retry {
 				p.device.options.Logger.Debug(E.Cause(err, p, ": send handshake initiation"))
 			} else {
