@@ -41,14 +41,15 @@ func ListenPair(ctx context.Context, listener Listener, logger logger.Logger, po
 			if err4 != nil {
 				return pair, E.Errors(E.Cause(err4, "listen UDP4"), E.Cause(err6, "listen UDP6"))
 			}
-			if port == 0 && attempt < 100 && E.IsMulti(err6, syscall.EADDRINUSE) {
+			if port == 0 && attempt < 100 && isPortTaken(err6) {
 				socket4.Close()
 				continue
 			}
-			if !allowPartial && !E.IsMulti(err6, syscall.EAFNOSUPPORT) {
+			if !allowPartial && E.IsMulti(err6, errAddressInUse) {
 				socket4.Close()
 				return pair, E.Cause(err6, "listen UDP6")
 			}
+			logger.Debug(E.Cause(err6, "listen UDP6"))
 		}
 		pair = [2]*Socket{socket4, socket6}
 		if listener != nil {

@@ -6,9 +6,20 @@ import (
 
 	"github.com/sagernet/sing-wireguard/internal/rio"
 	"github.com/sagernet/sing/common/control"
+	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+
+	"golang.org/x/sys/windows"
 )
+
+// The value of syscall.EADDRINUSE on Windows is made up.
+const errAddressInUse = windows.WSAEADDRINUSE
+
+// Windows reserves port ranges for each address family separately.
+func isPortTaken(err error) bool {
+	return E.IsMulti(err, errAddressInUse, windows.WSAEACCES)
+}
 
 func listenSocket(ctx context.Context, network string, address netip.AddrPort, configure control.Func, options N.ReadWaitOptions) (*Socket, error) {
 	if err := ctx.Err(); err != nil {
