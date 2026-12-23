@@ -36,6 +36,9 @@ type Socket struct {
 	frontHeadroom   int
 	rearHeadroom    int
 
+	openAccess sync.Mutex
+	opened     map[M.Socksaddr]struct{}
+
 	native  batchConn
 	prefix  netip.Prefix
 	members atomic.Pointer[[]*Socket]
@@ -159,6 +162,7 @@ func (s *Socket) Close() error {
 type packetBatch struct {
 	access       sync.Mutex
 	destinations []M.Socksaddr
+	newOpener    func() []byte
 }
 
 func (s *Socket) WritePackets(packets []*buf.Buffer, destination M.Socksaddr) error {
@@ -174,6 +178,29 @@ func (b *packetBatch) write(s *Socket, packets []*buf.Buffer, destination M.Sock
 		s = member
 		local = packetInfo{}
 	}
+	if b.newOpener != nil {
+		b.open(s, destination, local)
+	}
+	return b.writeTo(s, packets, destination, local)
+}
+
+func (b *packetBatch) open(s *Socket, destination M.Socksaddr, local packetInfo) {
+	s.openAccess.Lock()
+	defer s.openAccess.Unlock()
+	if _, opened := s.opened[destination]; opened {
+		return
+	}
+	err := b.writeTo(s, []*buf.Buffer{buf.As(b.newOpener())}, destination, local)
+	if err != nil {
+		return
+	}
+	if s.opened == nil {
+		s.opened = make(map[M.Socksaddr]struct{})
+	}
+	s.opened[destination] = struct{}{}
+}
+
+func (b *packetBatch) writeTo(s *Socket, packets []*buf.Buffer, destination M.Socksaddr, local packetInfo) error {
 	if s.native != nil {
 		return s.native.writePackets(packets, destination, local)
 	}
