@@ -123,6 +123,12 @@ func (s *Socket) readPackets() ([]*buf.Buffer, []M.Socksaddr, []packetInfo, erro
 	}
 	buffer := s.readOptions.NewPacketBuffer()
 	source, err := s.conn.ReadPacket(buffer)
+	for N.IsPacketTooBig(err) {
+		// Windows fails a read if the datagram does not fit.
+		buffer.Release()
+		buffer = s.readOptions.NewPacketBuffer()
+		source, err = s.conn.ReadPacket(buffer)
+	}
 	if err != nil {
 		buffer.Release()
 		return nil, nil, nil, err
