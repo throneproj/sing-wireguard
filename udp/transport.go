@@ -20,6 +20,7 @@ import (
 
 type Device interface {
 	MTU() int
+	Framing() wireguard.Framing
 	Receive([]wireguard.Datagram)
 }
 
@@ -49,6 +50,7 @@ type Transport struct {
 	readOptions N.ReadWaitOptions
 	mode        socketMode
 	peers       int
+	framed      bool
 	hasReserved atomic.Bool
 	current     atomic.Pointer[binding]
 	generation  uint64
@@ -66,10 +68,19 @@ type binding struct {
 }
 
 func NewTransport(options Options) *Transport {
+	mtu := max(1500, options.Device.MTU()) + wireguard.HeaderSize + wireguard.Tailroom
+	framing := options.Device.Framing()
+	if framing != nil {
+		mtu += max(
+			framing.Headroom(wireguard.MessageInitiation), framing.Headroom(wireguard.MessageResponse),
+			framing.Headroom(wireguard.MessageCookieReply), framing.Headroom(wireguard.MessageTransport),
+		)
+	}
 	t := &Transport{
 		options: options,
+		framed:  framing != nil,
 		readOptions: N.ReadWaitOptions{
-			MTU:           max(1500, options.Device.MTU()) + wireguard.HeaderSize + wireguard.Tailroom,
+			MTU:           mtu,
 			FrontHeadroom: max(0, options.FrontHeadroom-wireguard.HeaderSize),
 		},
 	}
@@ -82,6 +93,9 @@ func NewTransport(options Options) *Transport {
 }
 
 func (t *Transport) Endpoint(address M.Socksaddr, reserved [3]byte) wireguard.Endpoint {
+	if t.framed {
+		reserved = [3]byte{}
+	}
 	if reserved != [3]byte{} {
 		t.hasReserved.Store(true)
 	}
@@ -286,9 +300,9 @@ func (b *binding) receive(index int, socket *Socket) {
 				local = locals[i]
 			}
 			var reserved [3]byte
-			if hasReserved && packet.Len() >= 4 {
-				reserved = [3]byte(packet.Bytes()[1:4])
-				clear(packet.Bytes()[1:4])
+			if data := packet.Bytes(); hasReserved && len(data) >= 4 && data[0] >= 1 && data[0] <= 4 {
+				reserved = [3]byte(data[1:4])
+				clear(data[1:4])
 			}
 			if remote == nil || remote.address != address || remote.local != local || remote.reserved != reserved {
 				remote = &source{binding: b, socket: replySocket, address: address, local: local, reserved: reserved}
