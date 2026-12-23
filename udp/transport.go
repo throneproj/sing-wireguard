@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/sagernet/sing-wireguard"
 	"github.com/sagernet/sing/common/buf"
@@ -22,6 +23,7 @@ type Device interface {
 	MTU() int
 	Framing() wireguard.Framing
 	Receive([]wireguard.Datagram)
+	RetryHandshakes()
 }
 
 type Options struct {
@@ -44,6 +46,11 @@ type Options struct {
 	// MaxPacketSize is the size of the largest packet that Prelude or NewOpener returns.
 	MaxPacketSize int
 }
+
+const (
+	silentFlowTimeout = 15 * time.Second
+	redialInterval    = time.Second
+)
 
 type socketMode uint8
 
@@ -77,6 +84,7 @@ type binding struct {
 
 	// remote is the address of the only peer behind a detour.
 	remote M.Socksaddr
+	dialed time.Time
 }
 
 func NewTransport(options Options) *Transport {
@@ -233,8 +241,12 @@ func (b *binding) dial(index int, destination M.Socksaddr) (*Socket, error) {
 			return nil, err
 		}
 	} else {
+		if b.remote.IsValid() && time.Since(b.dialed) < redialInterval {
+			return nil, E.New("UDP flow to ", b.remote, " closed by detour")
+		}
 		var err error
 		socket, err = b.dialDetour(destination)
+		b.dialed = time.Now()
 		if err != nil {
 			return nil, err
 		}
@@ -274,6 +286,26 @@ func (b *binding) discard(index int, socket *Socket) {
 	}
 }
 
+// renew lets an initiation open a new flow. A retry replaces a flow that has been silent for
+// long, since a detour can lose one without an error.
+func (b *binding) renew(retry bool) {
+	b.dialAccess.Lock()
+	defer b.dialAccess.Unlock()
+	b.dialed = time.Time{}
+	socket := b.sockets[0]
+	if !retry || socket == nil {
+		return
+	}
+	// This compares wall clocks, so the time asleep counts.
+	since := socket.unanswered.Load()
+	if since == 0 || time.Since(time.Unix(0, since)) < silentFlowTimeout {
+		return
+	}
+	b.options.Logger.Debug("no reply from ", b.remote, ", replacing UDP flow")
+	b.sockets[0] = nil
+	socket.Close()
+}
+
 func (b *binding) send(batch *packetBatch, packets []*buf.Buffer, destination M.Socksaddr, local packetInfo) error {
 	index := 0
 	if destination.IsIPv6() && !b.remote.IsValid() {
@@ -298,10 +330,16 @@ func (b *binding) send(batch *packetBatch, packets []*buf.Buffer, destination M.
 	if b.options.OnActivity != nil {
 		firstSize, total = packets[0].Len(), buf.LenMulti(packets)
 	}
+	if b.remote.IsValid() && socket.unanswered.Load() == 0 {
+		socket.unanswered.Store(time.Now().UnixNano())
+	}
 	err := batch.write(socket, packets, destination, local)
 	if err != nil {
-		if b.mode != modeListen {
+		if b.mode != modeListen && !N.IsPacketTooBig(err) {
 			b.discard(index, socket)
+			if b.remote.IsValid() {
+				b.options.Device.RetryHandshakes()
+			}
 		}
 		return err
 	}
@@ -331,8 +369,14 @@ func (b *binding) receive(index int, socket *Socket) {
 					b.options.Logger.Debug(E.Cause(err, "receive WireGuard packets"))
 				}
 				b.discard(index, socket)
+				if b.remote.IsValid() {
+					b.options.Device.RetryHandshakes()
+				}
 			}
 			return
+		}
+		if b.remote.IsValid() {
+			socket.unanswered.Store(0)
 		}
 		hasReserved := b.hasReserved.Load()
 		for i, packet := range packets {
