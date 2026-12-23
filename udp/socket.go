@@ -35,6 +35,7 @@ type Socket struct {
 	connectedWriter N.ConnectedPacketBatchWriter
 	frontHeadroom   int
 	rearHeadroom    int
+	unanswered      atomic.Int64
 
 	openAccess sync.Mutex
 	opened     map[M.Socksaddr]struct{}

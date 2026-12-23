@@ -101,6 +101,7 @@ func (e *endpoint) send(packets []*buf.Buffer, initiation bool) error {
 		e.lookup = nil
 		e.generation = b.generation
 	}
+	retry := e.initiated
 	if initiation {
 		e.initiated = true
 	}
@@ -121,6 +122,9 @@ func (e *endpoint) send(packets []*buf.Buffer, initiation bool) error {
 	if !destination.IsValid() {
 		buf.ReleaseMulti(packets)
 		return E.New("no WireGuard endpoint")
+	}
+	if initiation && b.remote.IsValid() {
+		b.renew(retry)
 	}
 	if e.reserved != [3]byte{} {
 		for _, packet := range packets {
