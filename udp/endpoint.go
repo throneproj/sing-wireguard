@@ -3,6 +3,7 @@ package udp
 import (
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 
 	"github.com/sagernet/sing-wireguard"
@@ -22,7 +23,9 @@ type endpoint struct {
 	roaming    M.Socksaddr
 	local      packetInfo
 	initiated  bool
-	lookup     func() ([]netip.Addr, error)
+	attempt    uint64
+	known      M.Socksaddr
+	lookup     *lookup
 }
 
 type source struct {
@@ -68,6 +71,7 @@ func (e *endpoint) Authenticated(remote wireguard.Source) {
 	e.roaming = s.address
 	e.local = s.local
 	e.initiated = false
+	e.known = s.address
 	e.lookup = nil
 }
 
@@ -98,12 +102,15 @@ func (e *endpoint) send(packets []*buf.Buffer, initiation bool) error {
 			e.roaming = M.Socksaddr{}
 		}
 		e.local = packetInfo{}
-		e.lookup = nil
-		e.generation = b.generation
+		if e.generation != b.generation {
+			e.lookup = nil
+			e.generation = b.generation
+		}
 	}
 	retry := e.initiated
 	if initiation {
 		e.initiated = true
+		e.attempt++
 	}
 	destination, local := e.roaming, e.local
 	if !destination.IsValid() {
@@ -111,13 +118,10 @@ func (e *endpoint) send(packets []*buf.Buffer, initiation bool) error {
 	}
 	// Behind a detour, the domain of a single peer is up to the detour.
 	resolve := destination.IsDomain() && !b.remote.IsDomain()
-	if resolve && (initiation || e.lookup == nil) {
-		ctx := b.ctx
-		e.lookup = sync.OnceValues(func() ([]netip.Addr, error) {
-			return e.transport.options.Lookup(ctx, destination.Fqdn)
-		})
+	if resolve && (e.lookup == nil || initiation && e.lookup.finished()) {
+		e.lookup = e.transport.resolve(b.ctx, destination)
 	}
-	lookup := e.lookup
+	lookup, known, attempt := e.lookup, e.known, e.attempt
 	e.access.Unlock()
 	if !destination.IsValid() {
 		buf.ReleaseMulti(packets)
@@ -137,24 +141,48 @@ func (e *endpoint) send(packets []*buf.Buffer, initiation bool) error {
 		}
 		return b.send(&e.batch, packets, destination, local)
 	}
-	addresses, err := lookup()
-	if err != nil {
-		buf.ReleaseMulti(packets)
-		return E.Cause(err, "resolve peer ", destination.Fqdn)
+	if initiation {
+		return e.sendUnresolved(b, packets[0], known, lookup, attempt)
 	}
-	if len(addresses) == 0 {
-		buf.ReleaseMulti(packets)
-		return E.New("no address for peer ", destination.Fqdn)
+	if !known.IsValid() || lookup.finished() {
+		addresses, err := lookup.wait()
+		if err == nil && !slices.Contains(addresses, known) {
+			known = addresses[0]
+		} else if !known.IsValid() {
+			buf.ReleaseMulti(packets)
+			return err
+		}
 	}
-	if !initiation {
-		return b.send(&e.batch, packets, M.SocksaddrFrom(addresses[0].Unmap(), destination.Port), packetInfo{})
+	return b.send(&e.batch, packets, known, packetInfo{})
+}
+
+// sendUnresolved tries the last known address without waiting for the lookup, which may itself
+// depend on the tunnel.
+func (e *endpoint) sendUnresolved(b *binding, packet *buf.Buffer, known M.Socksaddr, lookup *lookup, attempt uint64) error {
+	defer packet.Release()
+	send := func(destination M.Socksaddr) error {
+		return b.send(&e.batch, e.transport.withPrelude([]*buf.Buffer{packet.ToOwned()}), destination, packetInfo{})
 	}
 	var sent bool
-	for _, address := range addresses[:len(addresses)-1] {
-		err = b.send(&e.batch, e.transport.withPrelude([]*buf.Buffer{packets[0].ToOwned()}), M.SocksaddrFrom(address.Unmap(), destination.Port), packetInfo{})
-		sent = sent || err == nil
+	if known.IsValid() {
+		sent = send(known) == nil
 	}
-	err = b.send(&e.batch, e.transport.withPrelude(packets), M.SocksaddrFrom(addresses[len(addresses)-1].Unmap(), destination.Port), packetInfo{})
+	addresses, err := lookup.wait()
+	if err != nil {
+		return err
+	}
+	e.access.Lock()
+	superseded := !e.initiated || e.attempt != attempt
+	e.access.Unlock()
+	if superseded {
+		return nil
+	}
+	for _, address := range addresses {
+		if address != known {
+			err = send(address)
+			sent = sent || err == nil
+		}
+	}
 	if sent {
 		return nil
 	}
