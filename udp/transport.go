@@ -59,6 +59,7 @@ type Transport struct {
 	mode        socketMode
 	dialer      N.Dialer
 	peers       int
+	remote      M.Socksaddr
 	framed      bool
 	hasReserved atomic.Bool
 	current     atomic.Pointer[binding]
@@ -74,6 +75,9 @@ type binding struct {
 	generation uint64
 	sockets    [2]*Socket
 	dialAccess sync.Mutex
+
+	// remote is the address of the only peer behind a detour.
+	remote M.Socksaddr
 }
 
 func NewTransport(options Options) *Transport {
@@ -110,8 +114,13 @@ func (t *Transport) Endpoint(address M.Socksaddr, reserved [3]byte) wireguard.En
 		t.hasReserved.Store(true)
 	}
 	canConnect := runtime.GOOS == "darwin" || (runtime.GOOS == "linux" || runtime.GOOS == "android") && t.options.Connected
-	if canConnect && t.mode != modeDetour {
-		t.peers++
+	t.peers++
+	if t.mode == modeDetour {
+		t.remote = M.Socksaddr{}
+		if t.peers == 1 {
+			t.remote = address
+		}
+	} else if canConnect {
 		// A connected socket is replaced after an error, which opens a flow without the prelude.
 		if t.peers == 1 && address.IsIP() && t.options.Prelude == nil {
 			t.mode = modeConnected
@@ -134,7 +143,7 @@ func (t *Transport) Bind(ctx context.Context, port uint16) (uint16, error) {
 	t.Unbind()
 	ctx, cancel := context.WithCancel(ctx)
 	t.generation++
-	b := &binding{Transport: t, ctx: ctx, cancel: cancel, mode: t.mode, generation: t.generation}
+	b := &binding{Transport: t, ctx: ctx, cancel: cancel, mode: t.mode, generation: t.generation, remote: t.remote}
 	if b.mode == modeConnected && port != 0 {
 		b.mode = modeListen
 	}
@@ -225,16 +234,36 @@ func (b *binding) dial(index int, destination M.Socksaddr) (*Socket, error) {
 			return nil, err
 		}
 	} else {
-		conn, err := b.dialer.ListenPacket(b.ctx, destination)
+		var err error
+		socket, err = b.dialDetour(destination)
 		if err != nil {
 			return nil, err
 		}
-		socket = NewDetourSocket(conn, b.readOptions)
 	}
 	b.sockets[index] = socket
 	b.options.Logger.Trace("opened UDP socket for ", destination)
 	b.readers.Go(func() { b.receive(index, socket) })
 	return socket, nil
+}
+
+func (b *binding) dialDetour(destination M.Socksaddr) (*Socket, error) {
+	if b.remote.IsValid() {
+		destination = b.remote
+	}
+	if destination.IsDomain() {
+		conn, err := b.dialer.DialContext(b.ctx, N.NetworkUDP, destination)
+		if err != nil {
+			return nil, err
+		}
+		socket := newConnectedSocket(conn, destination, b.readOptions)
+		socket.reserveHeadroom()
+		return socket, nil
+	}
+	conn, err := b.dialer.ListenPacket(b.ctx, destination)
+	if err != nil {
+		return nil, err
+	}
+	return NewDetourSocket(conn, b.readOptions), nil
 }
 
 func (b *binding) discard(index int, socket *Socket) {
@@ -248,7 +277,7 @@ func (b *binding) discard(index int, socket *Socket) {
 
 func (b *binding) send(batch *packetBatch, packets []*buf.Buffer, destination M.Socksaddr, local packetInfo) error {
 	index := 0
-	if destination.IsIPv6() {
+	if destination.IsIPv6() && !b.remote.IsValid() {
 		index = 1
 	}
 	var socket *Socket
@@ -309,6 +338,9 @@ func (b *binding) receive(index int, socket *Socket) {
 		hasReserved := b.hasReserved.Load()
 		for i, packet := range packets {
 			address := addresses[i].Unwrap()
+			if socket.remote.IsDomain() {
+				address = socket.remote
+			}
 			var local packetInfo
 			if locals != nil {
 				local = locals[i]
