@@ -33,6 +33,7 @@ type Peer[T any] struct {
 	previous, current, next *keypair
 	staged                  []*buf.Buffer
 	timers                  timers
+	window                  *window
 
 	outbound      chan *outboundBatch
 	generation    uint64
@@ -56,6 +57,19 @@ type keypair struct {
 	initiator bool
 	counter   uint64
 	replay    replay.Filter
+
+	rekeyAfter, refreshAfter time.Duration
+}
+
+func (d *Device[T]) newKeypair(keys noise.Keys, index uint32, now time.Time, initiator bool) *keypair {
+	return &keypair{
+		Keys:         keys,
+		index:        index,
+		created:      now.Round(0),
+		initiator:    initiator,
+		rekeyAfter:   d.timing.rekeyAfter.pick(),
+		refreshAfter: max(0, d.timing.rejectAfter.pick()-d.timing.keepalive.min-d.timing.rekeyTimeout.min),
+	}
 }
 
 func (p *Peer[T]) State() T {
@@ -84,7 +98,7 @@ func (p *Peer[T]) Active() bool {
 }
 
 func (p *Peer[T]) active(now time.Time) bool {
-	return p.current != nil && now.Sub(p.current.created) < rejectAfterTime
+	return p.current != nil && now.Sub(p.current.created) < p.device.timing.rejectAfter.max
 }
 
 func (p *Peer[T]) logPacketResult(operation string, err error, failures int) int {
@@ -107,11 +121,11 @@ func (p *Peer[T]) configure(options PeerOptions, running bool) {
 	if options.PreSharedKey != p.options.PreSharedKey || options.Hybrid != p.options.Hybrid {
 		p.dropKeys()
 	}
-	previous := p.options.PersistentKeepalive
+	previous, previousJitter := p.options.PersistentKeepalive, p.options.PersistentKeepaliveJitter
 	p.options = options
 	p.enabled = running
-	if running && previous != options.PersistentKeepalive {
-		if options.PersistentKeepalive > 0 {
+	if running && (previous != options.PersistentKeepalive || previousJitter != options.PersistentKeepaliveJitter) {
+		if options.PersistentKeepalive > 0 || options.PersistentKeepaliveJitter > 0 {
 			p.timers.persistent = time.Now()
 		} else {
 			p.timers.persistent = time.Time{}
@@ -125,9 +139,9 @@ func (p *Peer[T]) start() {
 	defer p.access.Unlock()
 	p.enabled = true
 	if p.current != nil {
-		p.timers.erase = p.current.created.Add(3 * rejectAfterTime)
+		p.timers.erase = p.current.created.Add(3 * p.device.timing.rejectAfter.max)
 	}
-	if p.current != nil || p.options.PersistentKeepalive > 0 {
+	if p.current != nil || p.options.PersistentKeepalive > 0 || p.options.PersistentKeepaliveJitter > 0 {
 		p.timers.keepalive = time.Now()
 	}
 	p.schedule()

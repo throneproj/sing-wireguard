@@ -28,6 +28,31 @@ type Source interface {
 type Datagram struct {
 	Source Source
 	Buffer *buf.Buffer
+
+	message MessageType
+}
+
+type MessageType uint32
+
+const (
+	MessageInitiation MessageType = iota + 1
+	MessageResponse
+	MessageCookieReply
+	MessageTransport
+)
+
+// Framing changes how messages look on the wire.
+type Framing interface {
+	// Type returns the value for the type field, which the device sets before it adds the MACs.
+	Type(message MessageType) uint32
+	// Headroom returns the space Encode needs in front of a message.
+	Headroom(message MessageType) int
+	// Trailer returns the number of random bytes to append to a handshake message.
+	Trailer(size, window int) int
+	Encode(message MessageType, packet *buf.Buffer)
+	// Decode removes everything but the message, whose type field stays as received.
+	// It returns zero if the packet holds none.
+	Decode(packet *buf.Buffer) MessageType
 }
 
 type Verdict uint8
@@ -46,6 +71,13 @@ type Options[T any] struct {
 	FrontHeadroom int
 	RearHeadroom  int
 
+	Framing Framing
+	// Padding replaces the padding to 16 bytes. The size is the datagram without padding,
+	// the window is the largest one seen between the peer and its address.
+	Padding        func(size, window int) int
+	Timing         Timing
+	DisableCookies bool
+
 	WriteInbound     func(peer *Peer[T], packets []*buf.Buffer) error
 	PrepareOutbound  func(peer *Peer[T], packet *buf.Buffer) Verdict
 	NewOutboundQueue func(write func(packets []*buf.Buffer)) io.Closer
@@ -61,4 +93,7 @@ type PeerOptions struct {
 	PersistentKeepalive time.Duration
 	Hybrid              bool
 	OnSession           func() *buf.Buffer
+
+	// PersistentKeepaliveJitter is the most to add at random to every PersistentKeepalive.
+	PersistentKeepaliveJitter time.Duration
 }
