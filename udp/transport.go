@@ -35,6 +35,11 @@ type Options struct {
 	OnSelectionChange func(context.Context)
 	Lookup            func(context.Context, string) ([]netip.Addr, error)
 	OnActivity        func(inbound bool, firstSize int, total int64)
+
+	// Prelude returns the packets to send ahead of every handshake initiation.
+	Prelude func() [][]byte
+	// MaxPacketSize is the size of the largest packet that Prelude returns.
+	MaxPacketSize int
 }
 
 type socketMode uint8
@@ -80,7 +85,7 @@ func NewTransport(options Options) *Transport {
 		options: options,
 		framed:  framing != nil,
 		readOptions: N.ReadWaitOptions{
-			MTU:           mtu,
+			MTU:           max(mtu, options.MaxPacketSize),
 			FrontHeadroom: max(0, options.FrontHeadroom-wireguard.HeaderSize),
 		},
 	}
@@ -102,7 +107,8 @@ func (t *Transport) Endpoint(address M.Socksaddr, reserved [3]byte) wireguard.En
 	canConnect := runtime.GOOS == "darwin" || (runtime.GOOS == "linux" || runtime.GOOS == "android") && t.options.Connected
 	if canConnect && t.mode != modeDetour {
 		t.peers++
-		if t.peers == 1 && address.IsIP() {
+		// A connected socket is replaced after an error, which opens a flow without the prelude.
+		if t.peers == 1 && address.IsIP() && t.options.Prelude == nil {
 			t.mode = modeConnected
 		} else {
 			t.mode = modeListen

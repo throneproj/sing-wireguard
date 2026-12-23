@@ -91,11 +91,15 @@ func (l *Link[T]) bindLocked() error {
 		}
 		return err
 	}
+	prelude := l.transport.options.Prelude != nil
 	if l.state == linkPending {
 		l.device.Start()
 		l.state = linkRunning
-	} else {
+	} else if !prelude {
 		l.device.Refresh()
+	}
+	if prelude {
+		l.device.Restart()
 	}
 	return nil
 }

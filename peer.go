@@ -188,6 +188,10 @@ func (p *Peer[T]) DropSession() {
 func (p *Peer[T]) Restart() {
 	p.access.Lock()
 	defer p.access.Unlock()
+	p.restart()
+}
+
+func (p *Peer[T]) restart() {
 	p.dropKeys()
 	p.lastInitiated = time.Time{}
 	p.requestHandshake(time.Now())
