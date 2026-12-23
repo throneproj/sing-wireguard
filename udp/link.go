@@ -65,6 +65,9 @@ func (l *Link[T]) Start() error {
 		return err
 	}
 	l.device.Start()
+	if l.transport.options.Prelude != nil {
+		l.device.Restart()
+	}
 	l.running = true
 	return nil
 }
@@ -94,7 +97,11 @@ func (l *Link[T]) rebindLocked() error {
 	if err != nil {
 		return err
 	}
-	l.device.Refresh()
+	if l.transport.options.Prelude != nil {
+		l.device.Restart()
+	} else {
+		l.device.Refresh()
+	}
 	return nil
 }
 

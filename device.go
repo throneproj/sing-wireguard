@@ -249,6 +249,19 @@ func (d *Device[T]) Refresh() {
 	}
 }
 
+// Restart is Refresh for a transport that has to open with a handshake: it replaces every session.
+func (d *Device[T]) Restart() {
+	d.access.Lock()
+	defer d.access.Unlock()
+	for _, peer := range d.network.Load().order {
+		peer.access.Lock()
+		if peer.current != nil {
+			peer.restart()
+		}
+		peer.access.Unlock()
+	}
+}
+
 func (d *Device[T]) Close() error {
 	d.access.Lock()
 	previous := d.network.Swap(&network[T]{routes: new(bart.Table[*Peer[T]])})

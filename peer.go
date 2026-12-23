@@ -179,6 +179,10 @@ func (p *Peer[T]) stop(remove bool) {
 func (p *Peer[T]) Restart() {
 	p.access.Lock()
 	defer p.access.Unlock()
+	p.restart()
+}
+
+func (p *Peer[T]) restart() {
 	p.dropKeys()
 	p.lastInitiated = time.Time{}
 	p.requestHandshake(time.Now())
