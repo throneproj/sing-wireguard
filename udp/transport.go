@@ -38,7 +38,10 @@ type Options struct {
 
 	// Prelude returns the packets to send ahead of every handshake initiation.
 	Prelude func() [][]byte
-	// MaxPacketSize is the size of the largest packet that Prelude returns.
+	// NewOpener returns a packet to send ahead of the first one to an address from a socket.
+	// It is not used behind a detour.
+	NewOpener func() []byte
+	// MaxPacketSize is the size of the largest packet that Prelude or NewOpener returns.
 	MaxPacketSize int
 }
 
@@ -114,7 +117,11 @@ func (t *Transport) Endpoint(address M.Socksaddr, reserved [3]byte) wireguard.En
 			t.mode = modeListen
 		}
 	}
-	return &endpoint{transport: t, address: address, reserved: reserved}
+	e := &endpoint{transport: t, address: address, reserved: reserved}
+	if t.mode != modeDetour {
+		e.batch.newOpener = t.options.NewOpener
+	}
+	return e
 }
 
 func (t *Transport) Bound() bool {
