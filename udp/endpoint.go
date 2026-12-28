@@ -23,6 +23,7 @@ type endpoint struct {
 	roaming    M.Socksaddr
 	local      packetInfo
 	initiated  bool
+	opening    bool
 	attempt    uint64
 	known      M.Socksaddr
 	lookup     *lookup
@@ -69,7 +70,9 @@ func (e *endpoint) Authenticated(remote wireguard.Source) {
 	}
 	e.generation = s.binding.generation
 	e.roaming = s.address
-	e.local = s.local
+	if !s.socket.handshake {
+		e.local = s.local
+	}
 	e.initiated = false
 	e.known = s.address
 	e.lookup = nil
@@ -108,10 +111,12 @@ func (e *endpoint) send(packets []*buf.Buffer, initiation bool) error {
 		}
 	}
 	retry := e.initiated
+	opening := e.opening
 	if initiation {
 		e.initiated = true
 		e.attempt++
 	}
+	e.opening = initiation && e.transport.options.HandshakeDetour != nil
 	destination, local := e.roaming, e.local
 	if !destination.IsValid() {
 		destination = e.address
@@ -137,6 +142,9 @@ func (e *endpoint) send(packets []*buf.Buffer, initiation bool) error {
 	}
 	if !resolve {
 		if initiation {
+			return e.sendInitiation(b, packets, destination, local)
+		}
+		if opening {
 			packets = e.transport.withPrelude(packets)
 		}
 		return b.send(&e.batch, packets, destination, local)
@@ -153,7 +161,17 @@ func (e *endpoint) send(packets []*buf.Buffer, initiation bool) error {
 			return err
 		}
 	}
+	if opening {
+		packets = e.transport.withPrelude(packets)
+	}
 	return b.send(&e.batch, packets, known, packetInfo{})
+}
+
+func (e *endpoint) sendInitiation(b *binding, packets []*buf.Buffer, destination M.Socksaddr, local packetInfo) error {
+	if b.options.HandshakeDetour != nil {
+		return b.sendHandshake(packets, destination)
+	}
+	return b.send(&e.batch, e.transport.withPrelude(packets), destination, local)
 }
 
 // sendUnresolved tries the last known address without waiting for the lookup, which may itself
@@ -161,7 +179,7 @@ func (e *endpoint) send(packets []*buf.Buffer, initiation bool) error {
 func (e *endpoint) sendUnresolved(b *binding, packet *buf.Buffer, known M.Socksaddr, lookup *lookup, attempt uint64) error {
 	defer packet.Release()
 	send := func(destination M.Socksaddr) error {
-		return b.send(&e.batch, e.transport.withPrelude([]*buf.Buffer{packet.ToOwned()}), destination, packetInfo{})
+		return e.sendInitiation(b, []*buf.Buffer{packet.ToOwned()}, destination, packetInfo{})
 	}
 	var sent bool
 	if known.IsValid() {
