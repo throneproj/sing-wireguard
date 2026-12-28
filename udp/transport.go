@@ -38,7 +38,12 @@ type Options struct {
 	Lookup            func(context.Context, string) ([]netip.Addr, error)
 	OnActivity        func(inbound bool, firstSize int, total int64)
 
-	// Prelude returns the packets to send ahead of every handshake initiation.
+	// HandshakeDetour carries the handshakes this side initiates, while everything else goes through UDPListener.
+	// The peer follows the first packet after a handshake to the address of the listener.
+	HandshakeDetour N.Dialer
+
+	// Prelude returns the packets to send ahead of every handshake initiation, or with a HandshakeDetour ahead of
+	// the first direct packet after one.
 	Prelude func() [][]byte
 	// NewOpener returns a packet to send ahead of the first one to an address from a socket.
 	// It is not used behind a detour.
@@ -81,6 +86,9 @@ type binding struct {
 	generation uint64
 	sockets    [2]*Socket
 	dialAccess sync.Mutex
+
+	handshakeAccess sync.Mutex
+	handshakeFlows  map[M.Socksaddr]*handshakeFlow
 
 	// remote is the address of the only peer behind a detour.
 	remote M.Socksaddr
@@ -212,6 +220,9 @@ func (t *Transport) Unbind() {
 	b.dialAccess.Lock()
 	closePair(b.sockets)
 	b.dialAccess.Unlock()
+	b.handshakeAccess.Lock()
+	b.handshakeFlows = nil
+	b.handshakeAccess.Unlock()
 }
 
 func (t *Transport) Close() error {
@@ -353,7 +364,7 @@ func (b *binding) receive(index int, socket *Socket) {
 	var batch [bufio.DefaultPacketReadBatchSize]wireguard.Datagram
 	var remote *source
 	replySocket := socket
-	if b.mode == modeListen {
+	if b.mode == modeListen && !socket.handshake {
 		replySocket = b.sockets[index]
 	}
 	for {
@@ -362,7 +373,11 @@ func (b *binding) receive(index int, socket *Socket) {
 			if b.ctx.Err() != nil || socket.Closed() {
 				return
 			}
-			if b.mode == modeListen {
+			if socket.handshake {
+				b.options.Logger.Debug(E.Cause(err, "receive WireGuard handshake packets"))
+				socket.Close()
+				b.options.Device.RetryHandshakes()
+			} else if b.mode == modeListen {
 				b.options.OnListenerError(b.ctx, err)
 			} else {
 				if !E.IsClosedOrCanceled(err) {
@@ -381,7 +396,7 @@ func (b *binding) receive(index int, socket *Socket) {
 		hasReserved := b.hasReserved.Load()
 		for i, packet := range packets {
 			address := addresses[i].Unwrap()
-			if socket.remote.IsDomain() {
+			if socket.remote.IsDomain() || socket.handshake {
 				address = socket.remote
 			}
 			var local packetInfo
@@ -398,7 +413,7 @@ func (b *binding) receive(index int, socket *Socket) {
 			}
 			batch[i] = wireguard.Datagram{Source: remote, Buffer: packet}
 		}
-		if b.options.OnActivity != nil {
+		if b.options.OnActivity != nil && !socket.handshake {
 			b.options.OnActivity(true, packets[0].Len(), int64(buf.LenMulti(packets)))
 		}
 		b.options.Device.Receive(batch[:len(packets)])

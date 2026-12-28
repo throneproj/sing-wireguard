@@ -37,6 +37,7 @@ type Socket struct {
 	frontHeadroom   int
 	rearHeadroom    int
 	unanswered      atomic.Int64
+	handshake       bool
 
 	openAccess sync.Mutex
 	opened     map[M.Socksaddr]struct{}
