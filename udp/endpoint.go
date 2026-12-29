@@ -27,6 +27,7 @@ type endpoint struct {
 	attempt    uint64
 	known      M.Socksaddr
 	lookup     *lookup
+	path       *directPath
 }
 
 type source struct {
@@ -35,6 +36,7 @@ type source struct {
 	address  M.Socksaddr
 	local    packetInfo
 	reserved [3]byte
+	session  uint32
 }
 
 func (s *source) Identity() []byte {
@@ -76,6 +78,9 @@ func (e *endpoint) Authenticated(remote wireguard.Source) {
 	e.initiated = false
 	e.known = s.address
 	e.lookup = nil
+	if s.binding.tracksPath() {
+		e.updatePathLocked(s)
+	}
 }
 
 func (e *endpoint) Send(packets []*buf.Buffer) error {
@@ -144,10 +149,7 @@ func (e *endpoint) send(packets []*buf.Buffer, initiation bool) error {
 		if initiation {
 			return e.sendInitiation(b, packets, destination, local)
 		}
-		if opening {
-			packets = e.transport.withPrelude(packets)
-		}
-		return b.send(&e.batch, packets, destination, local)
+		return e.sendDirect(b, packets, destination, local, opening)
 	}
 	if initiation {
 		return e.sendUnresolved(b, packets[0], known, lookup, attempt)
@@ -161,17 +163,22 @@ func (e *endpoint) send(packets []*buf.Buffer, initiation bool) error {
 			return err
 		}
 	}
+	return e.sendDirect(b, packets, known, packetInfo{}, opening)
+}
+
+func (e *endpoint) sendDirect(b *binding, packets []*buf.Buffer, destination M.Socksaddr, local packetInfo, opening bool) error {
+	socket := e.pathSocket(b, packets, destination)
 	if opening {
 		packets = e.transport.withPrelude(packets)
 	}
-	return b.send(&e.batch, packets, known, packetInfo{})
+	return b.send(&e.batch, socket, packets, destination, local)
 }
 
 func (e *endpoint) sendInitiation(b *binding, packets []*buf.Buffer, destination M.Socksaddr, local packetInfo) error {
 	if b.options.HandshakeDetour != nil {
 		return b.sendHandshake(packets, destination)
 	}
-	return b.send(&e.batch, e.transport.withPrelude(packets), destination, local)
+	return b.send(&e.batch, nil, e.transport.withPrelude(packets), destination, local)
 }
 
 // sendUnresolved tries the last known address without waiting for the lookup, which may itself

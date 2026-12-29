@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
@@ -38,6 +39,7 @@ type Socket struct {
 	rearHeadroom    int
 	unanswered      atomic.Int64
 	handshake       bool
+	path            bool
 
 	openAccess sync.Mutex
 	opened     map[M.Socksaddr]struct{}
@@ -192,6 +194,12 @@ func (s *Socket) LocalInterfaces(interfaces []control.Interface) []control.Inter
 		}
 	}
 	return local
+}
+
+// silent reports whether a packet has waited for a reply that long. It compares wall clocks, so the time asleep counts.
+func (s *Socket) silent(timeout time.Duration) bool {
+	since := s.unanswered.Load()
+	return since != 0 && time.Since(time.Unix(0, since)) >= timeout
 }
 
 func (s *Socket) Closed() bool {

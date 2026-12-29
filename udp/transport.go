@@ -89,6 +89,7 @@ type binding struct {
 
 	handshakeAccess sync.Mutex
 	handshakeFlows  map[M.Socksaddr]*handshakeFlow
+	tracked         []*Socket
 
 	// remote is the address of the only peer behind a detour.
 	remote M.Socksaddr
@@ -147,6 +148,11 @@ func (t *Transport) Endpoint(address M.Socksaddr, reserved [3]byte) wireguard.En
 		e.batch.newOpener = t.options.NewOpener
 	}
 	return e
+}
+
+// tracksPath is false for a peer that hides message types, which is no server behind a load balancer.
+func (t *Transport) tracksPath() bool {
+	return t.options.HandshakeDetour != nil && !t.framed
 }
 
 func (t *Transport) Bound() bool {
@@ -222,6 +228,7 @@ func (t *Transport) Unbind() {
 	b.dialAccess.Unlock()
 	b.handshakeAccess.Lock()
 	b.handshakeFlows = nil
+	closeAll(b.tracked)
 	b.handshakeAccess.Unlock()
 }
 
@@ -307,9 +314,7 @@ func (b *binding) renew(retry bool) {
 	if !retry || socket == nil {
 		return
 	}
-	// This compares wall clocks, so the time asleep counts.
-	since := socket.unanswered.Load()
-	if since == 0 || time.Since(time.Unix(0, since)) < silentFlowTimeout {
+	if !socket.silent(silentFlowTimeout) {
 		return
 	}
 	b.options.Logger.Debug("no reply from ", b.remote, ", replacing UDP flow")
@@ -317,13 +322,15 @@ func (b *binding) renew(retry bool) {
 	socket.Close()
 }
 
-func (b *binding) send(batch *packetBatch, packets []*buf.Buffer, destination M.Socksaddr, local packetInfo) error {
+// send picks the socket unless a path search has found one.
+func (b *binding) send(batch *packetBatch, socket *Socket, packets []*buf.Buffer, destination M.Socksaddr, local packetInfo) error {
 	index := 0
 	if destination.IsIPv6() && !b.remote.IsValid() {
 		index = 1
 	}
-	var socket *Socket
-	if b.mode == modeListen {
+	if socket != nil {
+		local = packetInfo{}
+	} else if b.mode == modeListen {
 		socket = b.sockets[index]
 		if socket == nil {
 			buf.ReleaseMulti(packets)
@@ -341,8 +348,8 @@ func (b *binding) send(batch *packetBatch, packets []*buf.Buffer, destination M.
 	if b.options.OnActivity != nil {
 		firstSize, total = packets[0].Len(), buf.LenMulti(packets)
 	}
-	if b.remote.IsValid() && socket.unanswered.Load() == 0 {
-		socket.unanswered.Store(time.Now().UnixNano())
+	if b.remote.IsValid() {
+		socket.unanswered.CompareAndSwap(0, time.Now().UnixNano())
 	}
 	err := batch.write(socket, packets, destination, local)
 	if err != nil {
@@ -364,9 +371,10 @@ func (b *binding) receive(index int, socket *Socket) {
 	var batch [bufio.DefaultPacketReadBatchSize]wireguard.Datagram
 	var remote *source
 	replySocket := socket
-	if b.mode == modeListen && !socket.handshake {
+	if b.mode == modeListen && !socket.handshake && !socket.path {
 		replySocket = b.sockets[index]
 	}
+	tracksPath := b.tracksPath()
 	for {
 		packets, addresses, locals, err := socket.readPackets()
 		if err != nil {
@@ -377,7 +385,7 @@ func (b *binding) receive(index int, socket *Socket) {
 				b.options.Logger.Debug(E.Cause(err, "receive WireGuard handshake packets"))
 				socket.Close()
 				b.options.Device.RetryHandshakes()
-			} else if b.mode == modeListen {
+			} else if b.mode == modeListen || socket.path {
 				b.options.OnListenerError(b.ctx, err)
 			} else {
 				if !E.IsClosedOrCanceled(err) {
@@ -390,7 +398,7 @@ func (b *binding) receive(index int, socket *Socket) {
 			}
 			return
 		}
-		if b.remote.IsValid() {
+		if b.remote.IsValid() || socket.handshake {
 			socket.unanswered.Store(0)
 		}
 		hasReserved := b.hasReserved.Load()
@@ -408,8 +416,12 @@ func (b *binding) receive(index int, socket *Socket) {
 				reserved = [3]byte(data[1:4])
 				clear(data[1:4])
 			}
-			if remote == nil || remote.address != address || remote.local != local || remote.reserved != reserved {
-				remote = &source{binding: b, socket: replySocket, address: address, local: local, reserved: reserved}
+			var session uint32
+			if tracksPath {
+				session = socket.sessionIndex(packet.Bytes())
+			}
+			if remote == nil || remote.address != address || remote.local != local || remote.reserved != reserved || remote.session != session {
+				remote = &source{binding: b, socket: replySocket, address: address, local: local, reserved: reserved, session: session}
 			}
 			batch[i] = wireguard.Datagram{Source: remote, Buffer: packet}
 		}

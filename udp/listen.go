@@ -85,6 +85,24 @@ func listenStdSocket(ctx context.Context, network string, address netip.AddrPort
 	return newSocket(conn, options), nil
 }
 
+func listenPathSocket(ctx context.Context, listener Listener, index int, options N.ReadWaitOptions) (*Socket, error) {
+	var socket *Socket
+	_, err := listener.OpenUDP(ctx, families[index], func(bindAddress netip.Addr, listenerControl control.Func) error {
+		if !bindAddress.IsValid() {
+			bindAddress = unspecified[index]
+		}
+		var err error
+		// Registered I/O would lock megabytes of memory for each of them.
+		socket, err = listenStdSocket(ctx, families[index], netip.AddrPortFrom(bindAddress, 0), listenerControl, options)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	socket.path = true
+	return socket, nil
+}
+
 func dialConn(ctx context.Context, listener Listener, destination M.Socksaddr) (net.Conn, *control.Interface, error) {
 	family := families[0]
 	if destination.IsIPv6() {
