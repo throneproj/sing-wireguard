@@ -215,7 +215,7 @@ func (b *binding) send(batch *packetBatch, packets []*buf.Buffer, destination M.
 		socket = b.sockets[index]
 		if socket == nil {
 			buf.ReleaseMulti(packets)
-			return E.New("no UDP socket for ", destination)
+			return E.Cause(errFamilyUnsupported, "no UDP socket for ", destination)
 		}
 	} else {
 		var err error
